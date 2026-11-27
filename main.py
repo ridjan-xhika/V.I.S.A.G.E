@@ -58,7 +58,8 @@ streaming_active = False
 public_url = None
 cameras = {}                      # name -> LiveCamera, in display order
 cameras_lock = threading.Lock()
-_push_state = {}                  # name -> (session, last_seq)
+_push_state = {}                  # name -> (session, last_seq, last_time)
+_session_alias = {}               # phone session -> (requested name, assigned name)
 _push_lock = threading.Lock()
 
 
@@ -222,8 +223,11 @@ def index():
 
 @flask_app.route('/phone')
 def phone_page():
+    phones = [c for c in camera_list() if c.is_push]
     return render_template('phone.html', allow_phones=ALLOW_PHONES,
-                           phone_names=[c.name for c in camera_list() if c.is_push])
+                           phone_names=[c.name for c in phones],
+                           free_names=[c.name for c in phones if not c.is_opened()],
+                           busy_names=[c.name for c in phones if c.is_opened()])
 
 
 @flask_app.route('/video_feed/<name>')
@@ -262,6 +266,32 @@ def snapshot_jpg(name):
         'Content-Disposition': f'attachment; filename="visage_{cam.name}_{time.strftime("%Y%m%d_%H%M%S")}.jpg"'})
 
 
+def _resolve_phone_name(name, session):
+    """If another phone is already streaming under `name`, give this phone (session) its own
+    name instead of refusing it: phone -> phone-2, phone-3, ... The choice sticks to the session."""
+    if not session or not ALLOW_PHONES:
+        return name
+    now = time.time()
+    with _push_lock:
+        alias = _session_alias.get(session)
+        if alias and alias[0] == name:
+            return alias[1]
+        owner, _, last = _push_state.get(name, (None, 0, 0.0))
+        if owner in (None, session) or now - last >= 3:
+            return name
+        n = 2
+        while True:
+            cand = f"{name[:20]}-{n}"
+            o, _, t = _push_state.get(cand, (None, 0, 0.0))
+            existing = get_camera(cand)
+            if (existing is None or existing.is_push) and (o is None or now - t >= 3):
+                break
+            n += 1
+        _session_alias[session] = (name, cand)
+        print(f"📱 Name '{name}' is in use – this phone joins as '{cand}'")
+        return cand
+
+
 @flask_app.route('/api/push_frame', methods=['POST'])
 def api_push_frame():
     """Receive a JPEG frame from a phone. X-Cam names the camera; unknown names create
@@ -270,6 +300,8 @@ def api_push_frame():
     name = (request.headers.get('X-Cam') or request.args.get('cam') or 'phone').strip().lower()
     if not NAME_RE.match(name):
         return jsonify({'error': 'invalid camera name (a-z, 0-9, - and _, max 24)'}), 400
+    session = request.headers.get('X-Session', '')
+    name = _resolve_phone_name(name, session)
     cam = get_camera(name)
     if cam is None:
         if not ALLOW_PHONES:
@@ -284,7 +316,6 @@ def api_push_frame():
         seq = int(request.headers.get('X-Seq', '0'))
     except ValueError:
         seq = 0
-    session = request.headers.get('X-Session', '')
     now = time.time()
     with _push_lock:
         last_session, last_seq, last_time = _push_state.get(name, (None, 0, 0.0))
@@ -300,7 +331,7 @@ def api_push_frame():
     if frame is None:
         return jsonify({'error': 'invalid image'}), 400
     cam.push_frame(frame)
-    return jsonify({'ok': True, 'motion': cam.motion_detected})
+    return jsonify({'ok': True, 'cam': name, 'motion': cam.motion_detected})
 
 
 @flask_app.route('/api/stats')

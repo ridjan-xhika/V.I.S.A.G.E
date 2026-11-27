@@ -80,10 +80,17 @@ const v = $('v');
 const MAX_INFLIGHT = 3;
 const SESSION = Math.random().toString(36).slice(2);
 const KNOWN = {{ phone_names|tojson }};
+const FREE = {{ free_names|tojson }};     // configured phone cameras nobody is using
+const BUSY = {{ busy_names|tojson }};     // names another phone is streaming as right now
+const newName = () => { let n; do { n = 'phone-' + Math.random().toString(36).slice(2, 6); } while (KNOWN.includes(n)); return n; };
 const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
                 set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} } };
-$('camName').value = new URLSearchParams(location.search).get('cam') || store.get('visage.cam')
-  || KNOWN[0] || ('phone-' + Math.random().toString(36).slice(2, 6));
+// Prefer: ?cam=  >  this phone's saved name (unless another phone is using it)  >  a free configured name  >  a new name
+{
+  const saved = store.get('visage.cam');
+  $('camName').value = new URLSearchParams(location.search).get('cam')
+    || (saved && !BUSY.includes(saved) ? saved : '') || FREE[0] || newName();
+}
 const camName = () => $('camName').value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/^[-_]+/, '').slice(0, 24) || 'phone';
 let activeName = 'phone';
 let stream = null, running = false, inflight = 0, seq = 0, wakeLock = null;
@@ -124,8 +131,21 @@ function tick(now) {
   canvas.toBlob(blob => {
     if (!blob) { inflight--; return; }
     fetch('/api/push_frame', { method: 'POST', body: blob, headers: { 'Content-Type': 'image/jpeg', 'X-Seq': mySeq, 'X-Session': SESSION, 'X-Cam': activeName } })
-      .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
+      .then(r => {
+        if (r.status === 409 && running) {      // name in use by another phone: stop and suggest a new one
+          stop();
+          $('camName').value = newName();
+          setPill('err', 'NAME TAKEN');
+          showMsg(`Another phone is already streaming as "${activeName}". A new name was filled in – tap Start again.`, true);
+          return Promise.reject(new Error('HTTP 409'));
+        }
+        return r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status));
+      })
       .then(d => {
+        if (d.cam && d.cam !== activeName) {       // server gave this phone its own name
+          activeName = d.cam; $('camName').value = d.cam; store.set('visage.cam', d.cam);
+          showMsg(`That name was in use, so this phone is streaming as "${d.cam}".`);
+        }
         if (failures > 3) showMsg('Streaming. Keep this page open with the screen on.');
         failures = 0;
         const t = performance.now();
@@ -133,7 +153,8 @@ function tick(now) {
         $('motionPill').hidden = !d.motion; $('view').classList.toggle('alert', !!d.motion);
         setPill('on', 'LIVE');
       })
-      .catch(e => { if (++failures > 3) showMsg('Upload to the PC failed (' + e.message + '). Is V.I.S.A.G.E running and the phone on the same Wi-Fi?', true);
+      .catch(e => { if (e.message === 'HTTP 409') return;
+                    if (++failures > 3) showMsg('Upload to the PC failed (' + e.message + '). Is V.I.S.A.G.E running and the phone on the same Wi-Fi?', true);
                     if (failures > 3) setPill('err', e.message.includes('401') ? 'BAD KEY'
                     : e.message.includes('429') ? 'TOO MANY CAMS' : e.message.includes('409') ? 'NAME TAKEN' : 'RETRYING'); })
       .finally(() => inflight--);
