@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
+<title>V.I.S.A.G.E Phone Cam</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d12; --panel:#12161e; --line:#232a37; --text:#e6e9ef; --muted:#8a93a6;
+          --accent:#4f8cff; --ok:#3ecf7a; --alert:#ff4d5e; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+         padding: max(12px, env(safe-area-inset-top)) 12px max(16px, env(safe-area-inset-bottom)); }
+  .top { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
+  .brand { font-weight:700; letter-spacing:.16em; font-size:13px; }
+  .brand span { color:var(--accent); }
+  .pill { display:inline-flex; gap:6px; align-items:center; font-size:12px; font-weight:700; letter-spacing:.06em;
+          padding:5px 10px; border-radius:99px; background:var(--panel); border:1px solid var(--line); }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--muted); }
+  .pill.on .dot { background:var(--ok); } .pill.err .dot { background:var(--alert); }
+  .pill.motion { border-color:var(--alert); color:#ffb3ba; } .pill.motion .dot { background:var(--alert); }
+  .view { position:relative; border-radius:16px; overflow:hidden; background:#000; border:1px solid var(--line); }
+  .view.alert { outline:3px solid var(--alert); outline-offset:-3px; }
+  video { width:100%; display:block; max-height:62vh; object-fit:contain; background:#000; }
+  .hud { position:absolute; left:10px; bottom:10px; right:10px; display:flex; justify-content:space-between;
+         font-size:12px; font-variant-numeric:tabular-nums; text-shadow:0 1px 2px #000; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:12px; }
+  label.field { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
+  input#camName { width:100%; font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line);
+                  border-radius:10px; padding:11px; text-transform:lowercase; }
+  select { width:100%; font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:11px; }
+  .btns { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:12px; }
+  button { font:inherit; font-weight:700; padding:15px; border-radius:12px; border:0; color:#fff; background:var(--accent); }
+  button.secondary { background:var(--panel); border:1px solid var(--line); }
+  button.stop { background:var(--alert); }
+  button:disabled { opacity:.45; }
+  .note { color:var(--muted); font-size:12px; margin-top:12px; text-align:center; }
+</style>
+</head>
+<body>
+  <div class="top">
+    <div class="brand">V.I.S.A.G.E <span>CAM</span></div>
+    <div style="display:flex;gap:6px">
+      <div id="motionPill" class="pill motion" hidden><span class="dot"></span>MOTION</div>
+      <div id="pill" class="pill"><span class="dot"></span><span id="pillText">IDLE</span></div>
+    </div>
+  </div>
+
+  <div class="view" id="view">
+    <video id="v" autoplay playsinline muted></video>
+    <div class="hud"><span id="hudFps">– fps</span><span id="hudRes"></span><span id="hudKb"></span></div>
+  </div>
+
+  <div class="grid">
+    <label class="field" style="grid-column: 1 / -1">Camera name (each phone needs its own)
+      <input id="camName" list="knownNames" maxlength="24" autocomplete="off" autocapitalize="none" spellcheck="false">
+      <datalist id="knownNames">{% for n in phone_names %}<option value="{{ n }}">{% endfor %}</datalist></label>
+    <label class="field">Lens
+      <select id="facing"><option value="environment">Back</option><option value="user">Front</option></select></label>
+    <label class="field">Frame rate
+      <select id="fps"><option value="15">15 fps</option><option value="24">24 fps</option>
+        <option value="30" selected>30 fps</option></select></label>
+    <label class="field">Quality
+      <select id="res"><option value="480">480p (fastest)</option><option value="720" selected>720p</option>
+        <option value="1080">1080p</option></select></label>
+    <label class="field">Compression
+      <select id="q"><option value="0.5">Low</option><option value="0.65" selected>Medium</option>
+        <option value="0.8">High</option></select></label>
+  </div>
+
+  <div class="btns">
+    <button id="go">▶ Start</button>
+    <button id="stop" class="stop" disabled>■ Stop</button>
+  </div>
+  <div class="note" id="msg">Keep this page open with the screen on. If fps is low, pick 480p or Low compression.</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const v = $('v');
+const MAX_INFLIGHT = 3;
+const SESSION = Math.random().toString(36).slice(2);
+const KNOWN = {{ phone_names|tojson }};
+const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+                set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} } };
+$('camName').value = new URLSearchParams(location.search).get('cam') || store.get('visage.cam')
+  || KNOWN[0] || ('phone-' + Math.random().toString(36).slice(2, 6));
+const camName = () => $('camName').value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/^[-_]+/, '').slice(0, 24) || 'phone';
+let activeName = 'phone';
+let stream = null, running = false, inflight = 0, seq = 0, wakeLock = null;
+let sentWindow = [], bytesWindow = [], lastSend = 0, failures = 0;
+const canvas = document.createElement('canvas');
+const ctx = canvas.getContext('2d', { alpha: false });
+
+function setPill(cls, text) { $('pill').className = 'pill ' + cls; $('pillText').textContent = text; }
+
+async function openCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  const h = +$('res').value;
+  stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: {
+    facingMode: $('facing').value, height: { ideal: h }, width: { ideal: Math.round(h * 16 / 9) },
+    frameRate: { ideal: +$('fps').value } } });
+  v.srcObject = stream;
+  await v.play().catch(() => {});
+}
+
+async function keepAwake() {
+  try { if ('wakeLock' in navigator && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => wakeLock = null); } } catch (e) {}
+}
+
+function tick(now) {
+  if (!running) return;
+  requestAnimationFrame(tick);
+  const interval = 1000 / +$('fps').value;
+  if (now - lastSend < interval - 2 || inflight >= MAX_INFLIGHT || !v.videoWidth) return;
+  lastSend = now;
+  const maxH = +$('res').value;
+  const scale = Math.min(1, maxH / Math.min(v.videoWidth, v.videoHeight));
+  canvas.width = Math.round(v.videoWidth * scale);
+  canvas.height = Math.round(v.videoHeight * scale);
+  ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+  inflight++;
+  const mySeq = ++seq;
+  canvas.toBlob(blob => {
+    if (!blob) { inflight--; return; }
+    fetch('/api/push_frame', { method: 'POST', body: blob, headers: { 'Content-Type': 'image/jpeg', 'X-Seq': mySeq, 'X-Session': SESSION, 'X-Cam': activeName } })
+      .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
+      .then(d => {
+        if (failures > 3) showMsg('Streaming. Keep this page open with the screen on.');
+        failures = 0;
+        const t = performance.now();
+        sentWindow.push(t); bytesWindow.push([t, blob.size]);
+        $('motionPill').hidden = !d.motion; $('view').classList.toggle('alert', !!d.motion);
+        setPill('on', 'LIVE');
+      })
+      .catch(e => { if (++failures > 3) showMsg('Upload to the PC failed (' + e.message + '). Is V.I.S.A.G.E running and the phone on the same Wi-Fi?', true);
+                    if (failures > 3) setPill('err', e.message.includes('401') ? 'BAD KEY'
+                    : e.message.includes('429') ? 'TOO MANY CAMS' : e.message.includes('409') ? 'NAME TAKEN' : 'RETRYING'); })
+      .finally(() => inflight--);
+  }, 'image/jpeg', +$('q').value);
+}
+
+setInterval(() => {
+  const t = performance.now();
+  sentWindow = sentWindow.filter(x => t - x < 2000);
+  bytesWindow = bytesWindow.filter(x => t - x[0] < 2000);
+  const kb = bytesWindow.reduce((a, b) => a + b[1], 0) / 2 / 1024;
+  $('hudFps').textContent = running ? (sentWindow.length / 2).toFixed(1) + ' fps' : '– fps';
+  $('hudRes').textContent = running && canvas.width ? canvas.width + '×' + canvas.height : '';
+  $('hudKb').textContent = running ? Math.round(kb) + ' KB/s' : '';
+}, 500);
+
+function showMsg(text, isError) {
+  $('msg').textContent = text;
+  $('msg').style.color = isError ? '#ffb3ba' : '';
+}
+
+async function start() {
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    setPill('err', 'NEEDS HTTPS');
+    showMsg('The camera only works on https:// pages. Open the https link from /phone in the Telegram bot, ' +
+            'in Chrome or Safari (not inside another app).', true);
+    return;
+  }
+  showMsg('Asking for camera permission…');
+  try { await openCamera(); }
+  catch (e) {
+    setPill('err', 'NO CAMERA');
+    showMsg(e.name === 'NotAllowedError'
+      ? 'Camera permission was blocked. Allow the camera for this site in the browser settings, then tap Start again.'
+      : 'Could not open the camera: ' + e.message + '. Close other apps using the camera and try again.', true);
+    return;
+  }
+  showMsg('Streaming. Keep this page open with the screen on.');
+  activeName = camName(); $('camName').value = activeName; store.set('visage.cam', activeName);
+  $('camName').disabled = true;
+  running = true; await keepAwake();
+  $('go').disabled = true; $('stop').disabled = false;
+  setPill('on', 'STARTING'); requestAnimationFrame(tick);
+}
+
+function stop() {
+  running = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  if (wakeLock) wakeLock.release();
+  $('go').disabled = false; $('stop').disabled = true; $('camName').disabled = false;
+  setPill('', 'IDLE'); $('motionPill').hidden = true;
+}
+
+for (const id of ['facing', 'res', 'fps']) $(id).onchange = () => { if (running) openCamera().catch(() => {}); };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && running) keepAwake(); });
+$('go').onclick = start; $('stop').onclick = stop;
+if (!window.isSecureContext) showMsg('⚠️ Not a secure (https) page – the camera will not work here.', true);
+</script>
+</body>
+</html>

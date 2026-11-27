@@ -39,6 +39,27 @@ Properly modularized, this system can be extended to other APIs, cloud services,
 
 ---
 
+## ⚡ Quick Start (Windows, phones / webcams / IP cams)
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+copy .env.example .env      # then fill in TOKEN (from @BotFather)
+.\.venv\Scripts\python main.py
+```
+
+1. **Telegram:** message your bot `/start`. If `ADMIN_CHAT_ID` is empty it replies with your chat ID – put it in `.env` and restart. Only those chat IDs can use the bot.
+2. **Dashboard:** open the `🖥️ Dashboard` link printed at startup. It shows every camera in a grid; click one for the full-rate stream, per-camera controls and its motion events.
+3. **Phones (no app):** open the `📱 Phone camera page` link on each phone (same Wi-Fi), accept the self-signed certificate warning once, allow the camera, give it a **name** (e.g. `frontdoor`) and tap **Start**. Every phone becomes its own camera.
+4. **Webcams / IP camera apps:** list them in `CAMERA_SOURCES`, e.g.
+   `CAMERA_SOURCES=frontdoor=phone,desk=0,garage=http://192.168.1.50:8080/video`
+   (`0` = webcam index, `http://…`/`rtsp://…` = IP Webcam, DroidCam, NVR streams).
+5. Allow Python through Windows Firewall on **Private** networks when prompted, or phones can't reach the PC.
+
+Motion alerts (photo + camera name) are pushed to the admin chats, one per motion event per camera; `/alerts` mutes them. Bot commands take an optional camera name: `/snapshot` (all live cameras), `/snapshot garage`, `/video 10 frontdoor`, `/motion desk`, `/cams`. The web pages require `?key=<ACCESS_KEY>` (set in `.env`).
+
+---
+
 ## 🔥 Key Features
 
 | Category             | Details                                                                                  |

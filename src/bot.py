@@ -3,429 +3,470 @@ import io
 import sys
 import time
 import asyncio
-from dotenv import load_dotenv
-from telegram import Update
-from telegram.ext import Application, CommandHandler, CallbackContext, ContextTypes
-from telegram.constants import ChatAction
+import tempfile
+from functools import wraps
+
 import cv2
-from pyngrok import ngrok
+from dotenv import load_dotenv
+from telegram import Update, BotCommand, InputMediaPhoto
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.constants import ChatAction
 
 # Add parent directory to path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# Import modules
+try:
+    from src.camera import detect_faces
+except ImportError:
+    from camera import detect_faces
+
+# main.py registers itself as "main" before importing this module, so this
+# gives us the live module (shared state), not a fresh copy.
 try:
     import main
 except ImportError:
-    print("⚠️  Warning: Streaming functionality not available")
+    print("⚠️  Warning: main module not available")
     main = None
 
-try:
-    from . import camera
-except ImportError:
-    try:
-        import camera
-    except ImportError:
-        print("⚠️  Warning: Camera module not found")
-        camera = None
-
 load_dotenv()
-TOKEN = os.getenv("TOKEN")
-if not TOKEN:
-    raise ValueError("TELEGRAM_BOT_TOKEN is not set in the .env file")
+TOKEN = os.getenv("TOKEN") or os.getenv("BOT_TOKEN")
+ADMIN_IDS = {
+    int(x) for x in os.getenv("ADMIN_CHAT_ID", "").replace(" ", "").split(",") if x.lstrip("-").isdigit()
+}
+ALERT_COOLDOWN = float(os.getenv("ALERT_COOLDOWN", "30"))   # seconds between alerts, per camera
+START_TIME = time.time()
 
-async def start(update: Update, context: CallbackContext) -> None:
-    """Initialize V.I.S.A.G.E with facial detection capabilities"""
-    welcome_msg = (
-        "🤖 Welcome to V.I.S.A.G.E!\n"
-        "Visual Intelligence Surveillance and General Engagement\n"
-        "👤 Now with Facial Detection!\n\n"
-        "🎯 System initialized and ready for commands.\n"
-        "Use /help to see all available commands."
-    )
-    await update.message.reply_text(welcome_msg)
+alerts_enabled = os.getenv("MOTION_ALERTS", "1") == "1"
 
-async def help_command(update: Update, context: CallbackContext) -> None:
-    """Show enhanced help message with facial detection features"""
-    help_text = (
-        "🎮 Available Commands:\n\n"
-        "📷 Camera Functions:\n"
-        "/snapshot – Capture snapshot with face detection\n"
-        "/snapshot_raw – Capture snapshot without face detection\n"
-        "/video – Record video clip with face detection\n"
-        "/video_raw – Record video clip without face detection\n\n"
-        "👤 Face Detection:\n"
-        "/toggle_faces – Enable/disable face detection\n"
-        "/face_stats – Show face detection statistics\n\n"
-        "🎥 Live Streaming:\n"
-        "/start_stream – Start live video streaming\n"
-        "/stop_stream – Stop live video streaming\n"
-        "/live – Get live stream URL and access info\n\n"
-        "⚙️ System Functions:\n"
-        "/status – Show system status and performance\n"
-        "/performance – Show detailed performance metrics\n"
-        "/toggle_processing – Enable/disable frame processing\n"
-        "/purge <n> – Delete last n messages (default: 50)\n"
-        "/help – Show this help message\n\n"
-        "💡 Tips:\n"
-        "• Face detection works in real-time on live stream\n"
-        "• Use /performance to monitor FPS and system load\n"
-        "• Toggle processing off for maximum performance"
-    )
-    await update.message.reply_text(help_text)
 
-async def live(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Provide live stream URL with face detection info"""
-    if main is None:
-        await update.message.reply_text("❌ Streaming functionality not available.")
-        return
-        
-    if not getattr(main, 'streaming_active', False):
-        await update.message.reply_text(
-            "📴 Live stream is not active.\n"
-            "Use /start_stream to begin streaming with face detection."
-        )
-        return
-    
-    local_ip = main.get_local_ip()
-    stream_url = f"http://{local_ip}:5000"
-    
-    try:
-        public_url = ngrok.get_tunnels()[0].public_url if ngrok.get_tunnels() else stream_url
-    except:
-        public_url = stream_url
-    
-    face_status = "✅ Active" if getattr(main.camera_instance, 'face_detection_enabled', False) else "❌ Disabled"
-    
-    access_info = (
-        f"*🎥 Live Stream Active*\n\n"
-        f"👤 *Face Detection:* {face_status}\n"
-        f"🌐 *Local URL:* {stream_url}\n"
-        f"🌍 *Public URL:* {public_url}\n\n"
-        f"[🔗 Click here to watch]({public_url})"
-    )
-    
-    await update.message.reply_text(access_info, parse_mode='Markdown')
+# ---------------------------------------------------------------- helpers
 
-async def start_stream(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Start live video stream with face detection"""
-    if main is None:
-        await update.message.reply_text("❌ Streaming functionality not available.")
-        return
-        
-    if getattr(main, 'streaming_active', False):
-        await update.message.reply_text("✅ Live stream is already active!\nUse /live to get access info.")
-        return
-    
-    status_msg = await update.message.reply_text("🎬 Initializing live stream with face detection...")
-    
-    try:
-        main.start_streaming()
-        
-        face_status = "✅ Enabled" if getattr(main.camera_instance, 'face_detection_enabled', False) else "⚠️ Disabled"
-        
-        await status_msg.edit_text(
-            "✅ *Live Stream Started!*\n\n"
-            "🎥 Stream is now active and ready\n"
-            f"👤 Face Detection: {face_status}\n"
-            "📱 Use /live to get access URLs\n"
-            "🌐 Web interface running on port 5000\n\n"
-            "⏱️ Stream initialization complete!"
-        , parse_mode='Markdown')
-        
-    except Exception as e:
-        await status_msg.edit_text(f"❌ Failed to start stream: {str(e)}")
+def restricted(func):
+    """Only allow chats listed in ADMIN_CHAT_ID. This bot exposes cameras, so it must not be public."""
+    @wraps(func)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        if chat_id in ADMIN_IDS:
+            return await func(update, context)
+        if update.message:
+            if not ADMIN_IDS:
+                await update.message.reply_text(
+                    "🔒 This bot is locked.\n"
+                    f"Your chat ID is: `{chat_id}`\n\n"
+                    "Put it in the .env file as `ADMIN_CHAT_ID=...` and restart V.I.S.A.G.E.",
+                    parse_mode="Markdown")
+            else:
+                await update.message.reply_text("⛔ Not authorized.")
+        print(f"🔒 Rejected command from chat {chat_id}")
+    return wrapper
 
-async def stop_stream(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Stop the live video stream"""
-    if main is None:
-        await update.message.reply_text("❌ Streaming functionality not available.")
-        return
-        
-    if not getattr(main, 'streaming_active', False):
-        await update.message.reply_text("📴 Live stream is not currently active.")
-        return
-    
-    main.stop_streaming()
-    
+
+def all_cams():
+    return main.camera_list() if main else []
+
+
+def live_cams():
+    return [c for c in all_cams() if c.is_opened()]
+
+
+def split_args(args):
+    """Return (number or None, camera or None, error message or None) from command args."""
+    number, cam, err = None, None, None
+    for a in args or []:
+        if a.isdigit():
+            number = int(a)
+        else:
+            cam = main.get_camera(a)
+            if cam is None:
+                names = ", ".join(c.name for c in all_cams()) or "none"
+                err = f"❓ No camera called '{a}'. Cameras: {names}"
+    return number, cam, err
+
+
+def targets(cam):
+    """The named camera, or every camera."""
+    return [cam] if cam else all_cams()
+
+
+def fmt_duration(seconds):
+    seconds = int(seconds)
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    return (f"{d}d " if d else "") + f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def fmt_clock(t):
+    return time.strftime('%H:%M:%S', time.localtime(t)) if t else "never"
+
+
+def encode_jpeg(frame, quality=88):
+    ok, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    return buffer.tobytes() if ok else None
+
+
+def cam_line(c):
+    s = c.get_stats()
+    state = f"🟢 {s['actual_fps']:.0f} fps" if s['camera_open'] else ("⚪ waiting" if c.is_push else "🔴 no signal")
+    flags = ("🚨" if s['motion_detection_enabled'] else "") + ("👤" if s['face_detection_enabled'] else "")
+    return f"• {c.name} ({s['kind']}) – {state} {flags}  events: {s['motion_event_count']}"
+
+
+NO_CAMS = "📷 No cameras yet. Open the phone page on a phone (/live shows the link)."
+
+
+# ---------------------------------------------------------------- commands
+
+@restricted
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "🛑 *Live Stream Stopped*\n\n"
-        "📴 Stream has been deactivated\n"
-        "💾 Resources have been freed\n"
-        "🔄 Use /start_stream to resume streaming"
-    , parse_mode='Markdown')
-
-async def toggle_faces(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Toggle face detection on/off"""
-    if main is None or not hasattr(main, 'camera_instance') or main.camera_instance is None:
-        await update.message.reply_text("❌ Camera not available.")
-        return
-    
-    if hasattr(main.camera_instance, 'toggle_face_detection'):
-        enabled = main.camera_instance.toggle_face_detection()
-        status = "✅ Enabled" if enabled else "❌ Disabled" 
-        await update.message.reply_text(f"👤 Face Detection: {status}")
-    else:
-        await update.message.reply_text("❌ Face detection not supported by current camera.")
-
-async def toggle_processing(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Toggle frame processing for performance optimization"""
-    if main is None or not hasattr(main, 'camera_instance') or main.camera_instance is None:
-        await update.message.reply_text("❌ Camera not available.")
-        return
-    
-    if hasattr(main.camera_instance, 'toggle_processing'):
-        enabled = main.camera_instance.toggle_processing()
-        status = "✅ Enabled" if enabled else "❌ Disabled"
-        perf_note = "\n💡 Disabling processing improves performance but removes face detection." if not enabled else ""
-        await update.message.reply_text(f"🎨 Frame Processing: {status}{perf_note}")
-    else:
-        await update.message.reply_text("❌ Processing toggle not supported.")
-
-async def face_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show face detection statistics"""
-    if main is None or not hasattr(main, 'camera_instance') or main.camera_instance is None:
-        await update.message.reply_text("❌ Camera not available.")
-        return
-    
-    try:
-        stats = main.camera_instance.get_stats()
-        
-        face_status = "✅ Active" if stats.get('face_detection_enabled', False) else "❌ Disabled"
-        processing_status = "✅ Active" if stats.get('processing_enabled', False) else "❌ Disabled"
-        dnn_status = "✅ Available" if stats.get('use_dnn', False) else "❌ Using Haar Cascades"
-        
-        stats_text = (
-            f"👤 *Face Detection Statistics*\n\n"
-            f"🔍 *Detection:* {face_status}\n"
-            f"🎨 *Processing:* {processing_status}\n"
-            f"🧠 *DNN Model:* {dnn_status}\n"
-            f"📊 *Current FPS:* {stats.get('actual_fps', 0):.1f}\n"
-            f"🎯 *Target FPS:* {stats.get('target_fps', 0)}\n"
-            f"📈 *Frames Processed:* {stats.get('frame_count', 0)}\n"
-            f"⚠️ *Errors:* {stats.get('error_count', 0)}"
-        )
-        
-        await update.message.reply_text(stats_text, parse_mode='Markdown')
-        
-    except Exception as e:
-        await update.message.reply_text(f"❌ Error getting face stats: {str(e)}")
-
-async def performance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show detailed performance metrics"""
-    if main is None or not hasattr(main, 'camera_instance') or main.camera_instance is None:
-        await update.message.reply_text("❌ Camera not available.")
-        return
-    
-    try:
-        stats = main.camera_instance.get_stats()
-        
-        actual_fps = stats.get('actual_fps', 0)
-        target_fps = stats.get('target_fps', 30)
-        efficiency = (actual_fps / target_fps * 100) if target_fps > 0 else 0
-        
-        performance_emoji = "🟢" if efficiency > 80 else "🟡" if efficiency > 60 else "🔴"
-        
-        perf_text = (
-            f"📊 *Performance Metrics*\n\n"
-            f"{performance_emoji} *Efficiency:* {efficiency:.1f}%\n"
-            f"⚡ *Actual FPS:* {actual_fps:.1f}\n"
-            f"🎯 *Target FPS:* {target_fps}\n"
-            f"📈 *Total Frames:* {stats.get('frame_count', 0):,}\n"
-            f"❌ *Error Count:* {stats.get('error_count', 0)}\n"
-            f"📷 *Camera Status:* {'✅ Open' if stats.get('camera_open', False) else '❌ Closed'}\n"
-            f"🎨 *Processing:* {'✅ Active' if stats.get('processing_enabled', False) else '❌ Disabled'}\n"
-            f"👤 *Face Detection:* {'✅ Active' if stats.get('face_detection_enabled', False) else '❌ Disabled'}\n\n"
-            f"💡 *Tips:*\n"
-            f"• Green (>80%): Excellent performance\n"
-            f"• Yellow (60-80%): Good performance\n"
-            f"• Red (<60%): Consider optimizing"
-        )
-        
-        await update.message.reply_text(perf_text, parse_mode='Markdown')
-        
-    except Exception as e:
-        await update.message.reply_text(f"❌ Error getting performance metrics: {str(e)}")
-
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show comprehensive system status"""
-    if main is None:
-        await update.message.reply_text("❌ Main system not available.")
-        return
-    
-    # Get streaming status
-    streaming_status = "✅ Active" if getattr(main, 'streaming_active', False) else "❌ Inactive"
-    
-    # Get camera status
-    camera_status = "❌ Not Available"
-    if hasattr(main, 'camera_instance') and main.camera_instance is not None:
-        try:
-            stats = main.camera_instance.get_stats()
-            camera_status = "✅ Connected" if stats.get('camera_open', False) else "⚠️ Disconnected"
-        except:
-            camera_status = "⚠️ Error"
-    
-    # Get face detection status
-    face_detection_status = "❌ Disabled"
-    if hasattr(main, 'camera_instance') and main.camera_instance is not None:
-        try:
-            stats = main.camera_instance.get_stats()
-            face_detection_status = "✅ Active" if stats.get('face_detection_enabled', False) else "❌ Disabled"
-        except:
-            face_detection_status = "⚠️ Unknown"
-    
-    status_text = (
-        f"🤖 *V.I.S.A.G.E System Status*\n\n"
-        f"🎥 *Live Stream:* {streaming_status}\n"
-        f"📷 *Camera:* {camera_status}\n"
-        f"👤 *Face Detection:* {face_detection_status}\n"
-        f"🌐 *Bot:* ✅ Online\n"
-        f"⏰ *Uptime:* {time.strftime('%H:%M:%S', time.gmtime(time.time()))}\n\n"
-        f"📱 Use /live for stream access\n"
-        f"📊 Use /performance for detailed metrics\n"
-        f"❓ Use /help for all commands"
+        "🤖 Welcome to V.I.S.A.G.E!\n"
+        "Visual Intelligent Surveillance And Guardian Engine\n\n"
+        f"📷 Cameras: {len(all_cams())} ({len(live_cams())} live) – /cams\n"
+        f"🚨 Motion alerts: {'ON' if alerts_enabled else 'OFF'} (/alerts to toggle)\n"
+        "Use /help to see all commands."
     )
-    
-    await update.message.reply_text(status_text, parse_mode='Markdown')
 
+
+@restricted
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "🎮 Commands  ([cam] = camera name, optional – default is all cameras)\n\n"
+        "📷 Cameras\n"
+        "/phone – link to add a phone as a camera\n"
+        "/cams – list cameras and their status\n"
+        "/snapshot [cam] – photo (all live cameras if no name)\n"
+        "/snapshot_raw [cam] – photo without overlay\n"
+        "/video [sec] [cam] – record a clip (default 5s, max 30)\n\n"
+        "🚨 Detection\n"
+        "/alerts – toggle motion alerts to this chat\n"
+        "/motion [cam] – toggle motion detection\n"
+        "/toggle_faces [cam] – toggle face detection\n"
+        "/face_stats – face detection stats\n\n"
+        "🎥 Stream\n"
+        "/live – dashboard and phone links\n"
+        "/start_stream · /stop_stream\n\n"
+        "⚙️ System\n"
+        "/status – system status\n"
+        "/performance – FPS per camera\n"
+        "/toggle_processing [cam] – overlay on/off\n"
+        "/help – this message"
+    )
+
+
+@restricted
+async def cams(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cs = all_cams()
+    if not cs:
+        await update.message.reply_text(NO_CAMS)
+        return
+    await update.message.reply_text("📷 Cameras\n\n" + "\n".join(cam_line(c) for c in cs))
+
+
+@restricted
+async def live(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    lan = main.lan_url()
+    lines = [
+        f"🎥 Stream: {'✅ active' if main.streaming_active else '⏸ paused (/start_stream)'}",
+        f"📷 Cameras live: {len(live_cams())}/{len(all_cams())}", "",
+        f"🖥 Dashboard (same Wi-Fi): {main.with_key(lan)}",
+        f"🌍 Public: {main.with_key(main.public_url)}" if main.public_url
+        else "🌍 Public: off (set NGROK_AUTHTOKEN to enable)",
+    ]
+    if main.has_phone_cameras():
+        lines.append(f"📱 Add a phone camera: {main.with_key(lan, '/phone')}")
+    await update.message.reply_text("\n".join(lines), disable_web_page_preview=True)
+
+
+@restricted
+async def phone(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    url = main.with_key(main.lan_url(), "/phone")
+    await update.message.reply_text(
+        "📱 Add this phone as a camera\n\n"
+        f"1. Tap: {url}\n"
+        "   (phone must be on the same Wi-Fi as the PC)\n"
+        "2. If it says 'connection not private': Advanced → Proceed\n"
+        "3. Type a camera name, tap ▶ Start, allow the camera\n"
+        "4. Keep the page open with the screen on\n\n"
+        "If the page doesn't open, open it in Chrome/Safari directly instead of Telegram's built-in browser.",
+        disable_web_page_preview=True)
+
+
+async def unknown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    if chat_id in ADMIN_IDS and update.message:
+        await update.message.reply_text("❓ Unknown command. Send /help for the list.")
+
+
+@restricted
+async def start_stream(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if main.streaming_active:
+        await update.message.reply_text("✅ Stream is already active. /live for links.")
+        return
+    main.start_streaming()
+    await update.message.reply_text("✅ Stream started. /live for links.")
+
+
+@restricted
+async def stop_stream(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not main.streaming_active:
+        await update.message.reply_text("📴 Stream is not active.")
+        return
+    main.stop_streaming()
+    await update.message.reply_text("⏸ Stream paused (detection and alerts keep running). /start_stream to resume.")
+
+
+async def _toggle(update, context, label, getter, setter):
+    _, cam, err = split_args(context.args)
+    if err:
+        await update.message.reply_text(err)
+        return
+    cs = targets(cam)
+    if not cs:
+        await update.message.reply_text(NO_CAMS)
+        return
+    new = not all(getter(c) for c in cs)       # if any is off, turn all on; else turn all off
+    for c in cs:
+        setter(c, new)
+    scope = cam.name if cam else f"all {len(cs)} cameras"
+    await update.message.reply_text(f"{label}: {'✅ Enabled' if new else '❌ Disabled'} ({scope})")
+
+
+@restricted
+async def toggle_motion(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _toggle(update, context, "🚨 Motion detection",
+                  lambda c: c.motion_detection_enabled, lambda c, v: c.set_motion_detection(v))
+
+
+@restricted
+async def toggle_faces(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _toggle(update, context, "👤 Face detection",
+                  lambda c: c.face_detection_enabled, lambda c, v: c.set_face_detection(v))
+
+
+@restricted
+async def toggle_processing(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _toggle(update, context, "🎨 Overlay",
+                  lambda c: c.processing_enabled, lambda c, v: setattr(c, "processing_enabled", v))
+
+
+@restricted
+async def toggle_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global alerts_enabled
+    alerts_enabled = not alerts_enabled
+    await update.message.reply_text(f"🔔 Motion alerts: {'✅ ON' if alerts_enabled else '🔕 OFF'}")
+
+
+@restricted
+async def face_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cs = all_cams()
+    if not cs:
+        await update.message.reply_text(NO_CAMS)
+        return
+    lines = ["👤 Face Detection", ""]
+    for c in cs:
+        state = "✅" if c.face_detection_enabled else "❌"
+        lines.append(f"• {c.name} {state} – now: {c.face_count}, appeared: {c.face_event_count}x, "
+                     f"last: {fmt_clock(c.last_face_time)}")
+    await update.message.reply_text("\n".join(lines))
+
+
+@restricted
+async def performance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cs = all_cams()
+    if not cs:
+        await update.message.reply_text(NO_CAMS)
+        return
+    lines = ["📊 Performance", ""]
+    for c in cs:
+        s = c.get_stats()
+        lines.append(f"• {c.name}: {s['actual_fps']:.1f} fps, {s['resolution'] or '–'}, "
+                     f"{s['frame_count']:,} frames, {s['error_count']} errors")
+    await update.message.reply_text("\n".join(lines))
+
+
+@restricted
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cs = all_cams()
+    last = max((c.last_motion_time for c in cs), default=0)
+    lines = [
+        "🤖 V.I.S.A.G.E Status", "",
+        f"🎥 Stream: {'✅ Active' if main.streaming_active else '⏸ Paused'}",
+        f"🔔 Alerts: {'ON' if alerts_enabled else 'OFF'}  (last motion: {fmt_clock(last)})",
+        f"⏰ Uptime: {fmt_duration(time.time() - START_TIME)}", "",
+        f"📷 Cameras ({len(live_cams())}/{len(cs)} live):",
+    ]
+    lines += [cam_line(c) for c in cs] or ["  none yet – open the phone page on a phone"]
+    await update.message.reply_text("\n".join(lines))
+
+
+async def _send_snapshots(update: Update, context, raw: bool) -> None:
+    _, cam, err = split_args(context.args)
+    if err:
+        await update.message.reply_text(err)
+        return
+    cs = [cam] if cam else live_cams()
+    if not cs:
+        await update.message.reply_text("❌ No live cameras right now." if all_cams() else NO_CAMS)
+        return
+    await update.message.reply_chat_action(ChatAction.UPLOAD_PHOTO)
+    photos = []
+    for c in cs:
+        ok, frame = c.read_raw_frame() if raw else c.read_processed_frame()
+        if not ok:
+            continue
+        caption = f"📸 {c.name}"
+        if not raw:
+            faces = await asyncio.to_thread(detect_faces, frame)
+            for (x, y, w, h) in faces:
+                cv2.rectangle(frame, (x, y), (x + w, y + h), (255, 200, 60), 2)
+            if faces:
+                caption += f" – {len(faces)} face(s)"
+        data = encode_jpeg(frame)
+        if data:
+            photos.append((data, caption))
+    if not photos:
+        await update.message.reply_text("❌ No frame yet – is the camera streaming?")
+    elif len(photos) == 1:
+        await update.message.reply_photo(photo=photos[0][0], caption=photos[0][1])
+    else:
+        for i in range(0, len(photos), 10):          # Telegram albums hold up to 10 photos
+            await update.message.reply_media_group(
+                [InputMediaPhoto(media=d, caption=c) for d, c in photos[i:i + 10]])
+
+
+@restricted
 async def snapshot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Capture a snapshot with face detection"""
-    if main is None or not hasattr(main, 'camera_instance') or main.camera_instance is None:
-        await update.message.reply_text("❌ Camera not available.")
-        return
-    
-    await update.message.reply_chat_action(ChatAction.UPLOAD_PHOTO)
-    status_msg = await update.message.reply_text("📸 Capturing snapshot with face detection...")
-    
-    try:
-        # Capture frame with face detection
-        ret, frame = main.camera_instance.read_processed_frame()
-        if not ret or frame is None:
-            await status_msg.edit_text("❌ Failed to capture snapshot.")
-            return
-        
-        # Convert to bytes
-        _, buffer = cv2.imencode('.jpg', frame)
-        photo_bytes = io.BytesIO(buffer.tobytes())
-        
-        # Send photo
-        await update.message.reply_photo(
-            photo=photo_bytes,
-            caption="📸 Snapshot with face detection overlay"
-        )
-        await status_msg.delete()
-        
-    except Exception as e:
-        await status_msg.edit_text(f"❌ Error capturing snapshot: {str(e)}")
+    await _send_snapshots(update, context, raw=False)
 
+
+@restricted
 async def snapshot_raw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Capture a raw snapshot without face detection"""
-    if main is None or not hasattr(main, 'camera_instance') or main.camera_instance is None:
-        await update.message.reply_text("❌ Camera not available.")
-        return
-    
-    await update.message.reply_chat_action(ChatAction.UPLOAD_PHOTO)
-    status_msg = await update.message.reply_text("📸 Capturing raw snapshot...")
-    
-    try:
-        # Capture raw frame
-        ret, frame = main.camera_instance.read_raw_frame()
-        if not ret or frame is None:
-            await status_msg.edit_text("❌ Failed to capture snapshot.")
-            return
-        
-        # Convert to bytes
-        _, buffer = cv2.imencode('.jpg', frame)
-        photo_bytes = io.BytesIO(buffer.tobytes())
-        
-        # Send photo
-        await update.message.reply_photo(
-            photo=photo_bytes,
-            caption="📸 Raw snapshot (no processing)"
-        )
-        await status_msg.delete()
-        
-    except Exception as e:
-        await status_msg.edit_text(f"❌ Error capturing raw snapshot: {str(e)}")
+    await _send_snapshots(update, context, raw=True)
 
+
+@restricted
 async def record_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Record a short video clip with face detection"""
-    if main is None or not hasattr(main, 'camera_instance') or main.camera_instance is None:
-        await update.message.reply_text("❌ Camera not available.")
+    duration, cam, err = split_args(context.args)
+    if err:
+        await update.message.reply_text(err)
         return
-    
-    # Get duration from command args (default 5 seconds)
-    duration = 5
-    if context.args and len(context.args) > 0:
-        try:
-            duration = min(max(int(context.args[0]), 1), 30)  # Limit 1-30 seconds
-        except ValueError:
-            pass
-    
+    duration = min(max(duration or 5, 1), 30)
+    if cam is None:
+        lc = live_cams()
+        if not lc:
+            await update.message.reply_text("❌ No live cameras right now." if all_cams() else NO_CAMS)
+            return
+        cam = lc[0]
+    status_msg = await update.message.reply_text(f"🎥 Recording {duration}s from {cam.name}…")
     await update.message.reply_chat_action(ChatAction.RECORD_VIDEO)
-    status_msg = await update.message.reply_text(f"🎥 Recording {duration}s video with face detection...")
-    
-    # This would need to be implemented in the camera module
-    await status_msg.edit_text("⚠️ Video recording feature coming soon!")
-
-async def purge(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Delete recent messages (admin function)"""
+    path = await asyncio.to_thread(cam.record_clip, duration, None, tempfile.gettempdir())
+    if not path:
+        await status_msg.edit_text(f"❌ Recording failed – no frames from {cam.name}.")
+        return
     try:
-        # Get number of messages to delete (default 50, max 100)
-        count = 50
-        if context.args and len(context.args) > 0:
-            count = min(max(int(context.args[0]), 1), 100)
-        
-        await update.message.reply_text(f"🗑️ Message purge feature would delete {count} messages.")
-        # Implementation would require chat admin permissions
-        
-    except ValueError:
-        await update.message.reply_text("❌ Please provide a valid number (1-100).")
-    except Exception as e:
-        await update.message.reply_text(f"❌ Error: {str(e)}")
+        await update.message.reply_chat_action(ChatAction.UPLOAD_VIDEO)
+        with open(path, "rb") as f:
+            await update.message.reply_video(video=f, caption=f"🎥 {cam.name} – {duration}s", supports_streaming=True)
+        await status_msg.delete()
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- motion alerts
+
+async def motion_watcher(app: Application) -> None:
+    """Background task: one photo alert per new motion event, per camera (with a cooldown)."""
+    seen = {}         # camera name -> motion_event_count already handled
+    last_alert = {}   # camera name -> time of last alert
+    while True:
+        await asyncio.sleep(0.5)
+        for c in all_cams():
+            try:
+                count = c.motion_event_count
+                if c.name not in seen:
+                    seen[c.name] = count
+                    continue
+                new_event = count > seen[c.name]
+                seen[c.name] = count
+                if not (new_event and alerts_enabled and ADMIN_IDS and c.motion_detection_enabled):
+                    continue
+                if time.time() - last_alert.get(c.name, 0) < ALERT_COOLDOWN:
+                    continue
+                ok, frame = c.read_processed_frame()
+                payload = encode_jpeg(frame) if ok else None
+                if payload is None:
+                    continue
+                last_alert[c.name] = time.time()
+                for chat_id in ADMIN_IDS:
+                    await app.bot.send_photo(
+                        chat_id=chat_id, photo=payload,
+                        caption=f"🚨 Motion on {c.name} – {time.strftime('%H:%M:%S')}\n"
+                                f"/video 10 {c.name} · /alerts to mute")
+                print(f"🚨 Motion alert sent for {c.name}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"⚠️ Motion alert error ({c.name}): {e}")
+
+
+async def post_init(app: Application) -> None:
+    await app.bot.set_my_commands([
+        BotCommand("phone", "Link to add a phone camera"),
+        BotCommand("cams", "List cameras"),
+        BotCommand("snapshot", "Photo from all / one camera"),
+        BotCommand("video", "Record a clip: /video 10 [cam]"),
+        BotCommand("live", "Dashboard links"),
+        BotCommand("status", "System status"),
+        BotCommand("alerts", "Toggle motion alerts"),
+        BotCommand("motion", "Toggle motion detection"),
+        BotCommand("toggle_faces", "Toggle face detection"),
+        BotCommand("help", "All commands"),
+    ])
+    app.bot_data["motion_task"] = asyncio.get_running_loop().create_task(motion_watcher(app))
+    for chat_id in ADMIN_IDS:
+        try:
+            await app.bot.send_message(
+                chat_id, f"🟢 V.I.S.A.G.E is online – {len(all_cams())} camera(s) configured. /cams")
+        except Exception as e:
+            print(f"⚠️ Could not message admin {chat_id}: {e}")
+
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle errors gracefully"""
     print(f"Exception while handling an update: {context.error}")
-    
     if isinstance(update, Update) and update.message:
-        await update.message.reply_text(
-            "⚠️ An error occurred while processing your request.\n"
-            "Please try again or use /help for available commands."
-        )
+        await update.message.reply_text("⚠️ Something went wrong. Try again or use /help.")
+
 
 def run_bot():
     """Main function to run the Telegram bot"""
+    if not TOKEN:
+        raise ValueError("TOKEN is not set in the .env file (get one from @BotFather)")
     print("🤖 Starting V.I.S.A.G.E Telegram Bot...")
-    
-    # Create application
-    application = Application.builder().token(TOKEN).build()
-    
-    # Add command handlers
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("help", help_command))
-    application.add_handler(CommandHandler("live", live))
-    application.add_handler(CommandHandler("start_stream", start_stream))
-    application.add_handler(CommandHandler("stop_stream", stop_stream))
-    application.add_handler(CommandHandler("toggle_faces", toggle_faces))
-    application.add_handler(CommandHandler("toggle_processing", toggle_processing))
-    application.add_handler(CommandHandler("face_stats", face_stats))
-    application.add_handler(CommandHandler("performance", performance))
-    application.add_handler(CommandHandler("status", status))
-    application.add_handler(CommandHandler("snapshot", snapshot))
-    application.add_handler(CommandHandler("snapshot_raw", snapshot_raw))
-    application.add_handler(CommandHandler("video", record_video))
-    application.add_handler(CommandHandler("video_raw", record_video))  # Placeholder
-    application.add_handler(CommandHandler("purge", purge))
-    
-    # Add error handler
+    if not ADMIN_IDS:
+        print("⚠️ ADMIN_CHAT_ID not set – bot is locked. Message it and it will reply with your chat ID.")
+
+    application = Application.builder().token(TOKEN).post_init(post_init).build()
+    handlers = {
+        "start": start, "help": help_command, "cams": cams, "cameras": cams, "live": live, "phone": phone,
+        "start_stream": start_stream, "stop_stream": stop_stream,
+        "toggle_faces": toggle_faces, "toggle_processing": toggle_processing,
+        "motion": toggle_motion, "alerts": toggle_alerts,
+        "face_stats": face_stats, "performance": performance, "status": status,
+        "snapshot": snapshot, "snapshot_raw": snapshot_raw,
+        "video": record_video, "video_raw": record_video,
+    }
+    for name, fn in handlers.items():
+        application.add_handler(CommandHandler(name, fn))
+    application.add_handler(MessageHandler(filters.COMMAND, unknown))
     application.add_error_handler(error_handler)
-    
-    print("✅ V.I.S.A.G.E Bot initialized successfully!")
-    print("🚀 Bot is now running...")
-    
-    # Run the bot
+
+    print("✅ Bot running – send /start to it on Telegram")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
+
 if __name__ == "__main__":
-    run_bot()
+    print("Run `python main.py` instead – the bot needs the cameras from main.py.")
